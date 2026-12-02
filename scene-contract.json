@@ -1,0 +1,209 @@
+{
+  "coordinateSystem": "glTF Y-up",
+  "unit": "meter",
+  "exportYUp": true,
+  "bounds": {
+    "x": [
+      -5.0,
+      5.0
+    ],
+    "y": [
+      0.0,
+      9.744
+    ],
+    "z": [
+      -5.0,
+      5.0
+    ]
+  },
+  "cutPlanes": {
+    "x": [
+      -5.0,
+      5.0
+    ],
+    "z": [
+      -5.0,
+      5.0
+    ],
+    "baseY": 0.0
+  },
+  "camera": {
+    "position": [
+      18.5,
+      17.5,
+      18.5
+    ],
+    "target": [
+      0.0,
+      4.3,
+      0.0
+    ],
+    "projection": "orthographic",
+    "orthoScale": 19.6
+  },
+  "rearCorner": [
+    -5.0,
+    -5.0
+  ],
+  "leftPillar": {
+    "x": [
+      -5.0,
+      -2.9
+    ],
+    "z": [
+      2.2,
+      5.0
+    ],
+    "topY": 4.053
+  },
+  "frontCorner": [
+    5.0,
+    5.0
+  ],
+  "upperCliff": {
+    "x": [
+      1.38,
+      5.0
+    ],
+    "z": [
+      -5.0,
+      -1.68
+    ],
+    "topY": 8.308
+  },
+  "waterY": 3.25,
+  "poolBaseY": [
+    0.0,
+    0.61
+  ],
+  "pool": {
+    "x": [
+      -3.0,
+      4.98
+    ],
+    "z": [
+      -2.6,
+      4.98
+    ],
+    "rightPlatformAndStairs": {
+      "x": [
+        2.25,
+        5.0
+      ],
+      "z": [
+        -1.62,
+        4.57
+      ]
+    },
+    "openFaces": [
+      {
+        "z": 5.0,
+        "x": [
+          -2.9,
+          5.0
+        ]
+      },
+      {
+        "x": 5.0,
+        "z": [
+          2.8,
+          5.0
+        ]
+      }
+    ]
+  },
+  "treeAnchor": [
+    0.35,
+    2.797,
+    -4.15
+  ],
+  "treeCrownCenter": [
+    -1.281,
+    9.616,
+    -2.42
+  ],
+  "swingBranchAnchors": [
+    [
+      -1.75,
+      7.859,
+      0.1
+    ],
+    [
+      0.65,
+      7.732,
+      0.1
+    ]
+  ],
+  "swingSeatCenter": [
+    -0.55,
+    4.35,
+    0.1
+  ],
+  "sunbathingLedge": {
+    "x": [
+      2.3,
+      5.0
+    ],
+    "z": [
+      -1.62,
+      1.0
+    ],
+    "topY": 4.352
+  },
+  "swimmerStandPos": [
+    2.88,
+    4.351,
+    0.15
+  ],
+  "bicyclePos": [
+    3.45,
+    8.308,
+    -3.55
+  ],
+  "fenceLine": {
+    "height": 1.15,
+    "posts": [
+      [
+        [
+          1.95,
+          8.274,
+          -4.86
+        ],
+        [
+          3.355,
+          8.316,
+          -4.86
+        ],
+        [
+          4.86,
+          8.321,
+          -4.86
+        ]
+      ],
+      [
+        [
+          4.86,
+          8.321,
+          -4.86
+        ],
+        [
+          4.86,
+          8.313,
+          -3.455
+        ],
+        [
+          4.86,
+          8.304,
+          -1.95
+        ]
+      ]
+    ]
+  },
+  "assets": {
+    "quarry": "quarry_block.glb",
+    "foliage": "tree_foliage.glb",
+    "props": "props.glb",
+    "swingSeatNode": "SwingSeat"
+  },
+  "swingMaxAngleDeg": 30
+}

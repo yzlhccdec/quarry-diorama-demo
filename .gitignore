@@ -1,0 +1,13 @@
+node_modules/
+dist/
+renders/
+.DS_Store
+
+# Blender cache and large downloaded raw/source assets
+tools/blender/__pycache__/
+tools/blender/textures/
+tools/blender/textures_v3/
+public/assets/raw/
+
+# Local third-party reference comparison image
+showcase/compare_orig_vs_new.png
