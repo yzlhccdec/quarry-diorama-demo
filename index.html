@@ -2,17 +2,22 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="theme-color" content="#172429" />
     <title>采石场水潭 · 微缩剖面</title>
   </head>
   <body>
     <div id="app"></div>
-    <div id="loading"><span>采石场水潭载入中</span><i><b id="progress"></b></i></div>
-    <nav id="hud" aria-label="视角与声音">
-      <button data-act="hero">主视角</button>
-      <button data-act="water">水体特写</button>
-      <button data-act="orbit">自动环绕</button>
-      <button data-act="audio">环境音</button>
+    <div id="loading" role="status" aria-live="polite">
+      <span id="stage">采石场水潭载入中</span><i><b id="progress"></b></i>
+      <button id="retry" type="button" hidden>重试</button>
+    </div>
+    <nav id="hud" aria-label="视角、声音与画质">
+      <button type="button" data-act="hero">主视角</button>
+      <button type="button" data-act="water">水体特写</button>
+      <button type="button" data-act="orbit" aria-pressed="false">自动环绕</button>
+      <button type="button" data-act="audio" aria-pressed="false">环境音</button>
+      <button type="button" data-act="quality">高画质</button>
     </nav>
     <script type="module" src="/src/main.js"></script>
   </body>

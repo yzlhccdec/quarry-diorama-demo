@@ -1,0 +1,27 @@
+{
+  "generated": "2026-12-02T13:47:29.825Z",
+  "mobile": {
+    "files": {
+      "assets-mobile/quarry_block.glb": 6283160,
+      "assets-mobile/tree_foliage.glb": 889364,
+      "assets-mobile/props.glb": 112200,
+      "assets-mobile/bicycle.glb": 456004,
+      "assets-mobile/swinger.glb": 498504,
+      "assets-mobile/swimmer.glb": 767920
+    },
+    "totalBytes": 9007152,
+    "textureVramMiB": 158.75
+  },
+  "desktop": {
+    "files": {
+      "assets/quarry_block.glb": 43999768,
+      "assets/tree_foliage.glb": 9116448,
+      "assets/props.glb": 361796,
+      "assets/bicycle.glb": 8260784,
+      "assets/swinger.glb": 7819992,
+      "assets/swimmer.glb": 7223928
+    },
+    "totalBytes": 76782716,
+    "textureVramMiB": 1498.75
+  }
+}

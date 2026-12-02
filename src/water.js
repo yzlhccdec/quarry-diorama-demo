@@ -3,25 +3,28 @@ import { GPUComputationRenderer } from 'three/addons/misc/GPUComputationRenderer
 
 // Physical pool water:
 //   Pass 0 (once): top-down height map -> wetMask, and a sun-space cache of the submerged quarry (lightEnv).
-//   Pass 1: 2D wave equation on a 256^2 GPGPU ping-pong grid with reflecting rock and absorbing glass faces.
-//   Pass 2: refracted-ray caustics into sun space (area ratio of a 512^2 grid, one draw per RGB wavelength).
+//   Pass 1: 2D wave equation on a GPGPU ping-pong grid with reflecting rock and absorbing glass faces.
+//   Pass 2: refracted-ray caustics into sun space (area ratio of a grid; desktop one draw per RGB wavelength, mobile one merged draw).
 //   Pass 3/4: refractive surface (sceneRT + Beer-Lambert) with RNM micro normals, and the two glass section walls.
+// Without float colour targets (or ?waterFallback=1) passes 0-2 are replaced by analytic ripples (WATER_ANALYTIC).
 
 export const WATER_Y = 3.25;
-const SIM_N = 256;
+export const DRY_LAYER = 1; // meshes wholly above the water: left out of the refraction copy, kept in shadows and the main pass
+export const LIGHT_LAYER = 31; // shadow-casting lights also live here, so the shadow map can be drawn in a pass of its own
 const DOM = { x0: -3.1, z0: -3.1, size: 8.1 }; // simulation domain: whole pool up to the glass at x = z = 5
 const LDOM = { x0: -4.5, z0: -3.1, size: 9.8 }; // sun space, indexed where a sun ray crosses the water plane
 const GLASS = 4.99;
 const SIM_DT = 1 / 60;
 const WAVE_C = 0.9; // m/s; CFL c*dt/dx = 0.47 <= 1/sqrt(2)
-const WARM_STEPS = 132;
 const MAX_STEPS = 12;
-const CAUST_N = 1024;
-const CAUST_GRID = 512;
 const IORS = [1.329, 1.333, 1.338];
-const STEP = 8.1 / 255; // surface mesh spacing ~ one sim texel
+// sim/grid/caust/env/micro: texel or vertex counts per side; surf: visible surface vertices per side (~one sim texel on desktop).
+const TIERS = {
+  desktop: { sim: 256, warm: 132, grid: 512, caust: 1024, env: 1024, micro: 512, modes: 64, surf: 256, refr: 1, samples: 4, iors: IORS },
+  mobile: { sim: 128, warm: 64, grid: 128, caust: 512, env: 512, micro: 256, modes: 32, surf: 96, refr: 0.75, samples: 0, iors: [1.333] },
+};
 
-console.assert(WAVE_C * SIM_DT / (DOM.size / SIM_N) <= Math.SQRT1_2, 'wave sim violates CFL');
+console.assert(WAVE_C * SIM_DT / (DOM.size / TIERS.desktop.sim) <= Math.SQRT1_2, 'wave sim violates CFL');
 
 // Shared by the water meshes and every caustics-receiving material.
 export const shared = {
@@ -36,6 +39,20 @@ export const shared = {
   uSim: { value: null },
   uDomain: { value: new THREE.Vector3(DOM.x0, DOM.z0, DOM.size) },
 };
+
+// Analytic ripples in the sim layout (r = height, ba = gradient): the fallback surface and the leaves bob on it.
+export const ANALYTIC_GLSL = /* glsl */ `
+vec4 waveAt(vec2 p, float t) {
+  const vec3 W[5] = vec3[5](vec3(5.1, 3.2, 0.0045), vec3(-3.4, 6.3, 0.0032), vec3(8.7, -2.9, 0.0022), vec3(2.2, 11.6, 0.0014), vec3(-12.8, -6.1, 0.0009));
+  vec4 s = vec4(0.0);
+  for (int i = 0; i < 5; i++) {
+    float ph = dot(W[i].xy, p) - sqrt(9.81 * length(W[i].xy)) * 0.6 * t + float(i) * 1.7;
+    s.r += W[i].z * sin(ph);
+    s.ba += W[i].z * W[i].xy * cos(ph);
+  }
+  return s;
+}
+`;
 
 const LIGHT_GLSL = /* glsl */ `
 uniform float uWaterY;
@@ -82,11 +99,11 @@ export function patchCaustics(material, { wet = false, k = 1 } = {}) {
           vec3 P = vCWorldPos;
           vec2 luv = lightUV(P);
           vec3 caus = texture2D(uCaustTex, luv).rgb; // outside the branch: mip selection needs uniform control flow
-          float uw = smoothstep(uWaterY + 0.03, uWaterY - 0.05, P.y) * inPool(P)
+          ${wet ? 'vec4 env = texture2D(uLightEnv, luv);' : ''}
+          float uw = (1.0 - smoothstep(uWaterY - 0.05, uWaterY + 0.03, P.y)) * inPool(P)
                    * step(0.0, luv.x) * step(luv.x, 1.0) * step(0.0, luv.y) * step(luv.y, 1.0);
           if (uw > 0.0) {
             ${wet ? `// Depth residual: only the first submerged surface along the sun ray receives the focused light.
-            vec4 env = texture2D(uLightEnv, luv);
             caus *= 1.0 - env.a * smoothstep(0.10, 0.30, env.y - P.y);` : ''}
             vec3 atten = exp(-vec3(0.30, 0.055, 0.075) * max(uWaterY - P.y, 0.0) * 1.09); // sun path under water
             vec3 kc = mix(vec3(1.0), caus * uCaustic, ${k.toFixed(2)}) * atten;
@@ -112,7 +129,13 @@ void main() {
 }`;
 const HEIGHT_FS = /* glsl */ `
 varying float vY;
-void main() { gl_FragColor = vec4(vY, 0.0, 0.0, 1.0); }`;
+void main() {
+  #ifdef WATER_ANALYTIC
+  gl_FragColor = vec4((vY + 1.0) / 12.0, 0.0, 0.0, 1.0); // 8-bit target: y in [-1, 11] m
+  #else
+  gl_FragColor = vec4(vY, 0.0, 0.0, 1.0);
+  #endif
+}`;
 
 const ENV_VS = /* glsl */ `
 ${LIGHT_GLSL}
@@ -145,13 +168,13 @@ void main() {
   gl_FragColor = vec4(water, sponge, water * max(uWaterY - H.r, 0.0), 1.0);
 }`;
 
-// Tileable micro-wave gradient: 64 integer-frequency modes, power-law spectrum, spread around the wind.
-const MICRO_FS = /* glsl */ `
+// Tileable micro-wave gradient: integer-frequency modes, power-law spectrum, spread around the wind.
+const MICRO_FS = (modes) => /* glsl */ `
 float h1(float n) { return fract(sin(n * 12.9898 + 4.1414) * 43758.5453); }
 void main() {
   vec2 uv = gl_FragCoord.xy / resolution;
   vec2 g = vec2(0.0);
-  for (int i = 0; i < 64; i++) {
+  for (int i = 0; i < ${modes}; i++) {
     float fi = float(i);
     float ang = 0.64 + (h1(fi + 1.0) - 0.5) * 2.7;
     float km = mix(3.0, 30.0, pow(h1(fi + 7.3), 1.7));
@@ -160,7 +183,7 @@ void main() {
     float a = pow(length(n), -1.45);
     g += a * 6.2831853 * n * cos(6.2831853 * dot(n, uv) + h1(fi + 13.7) * 6.2831853);
   }
-  gl_FragColor = vec4(g * 0.05, 0.0, 1.0);
+  gl_FragColor = vec4(g * ${(0.05 * Math.sqrt(64 / modes)).toFixed(4)}, 0.0, 1.0); // random-phase sum grows ~sqrt(modes)
 }`;
 
 // ---------- Pass 1: wave equation ----------
@@ -225,8 +248,8 @@ void main() {
   float wet = texture2D(tMask, suv).r;
   // Two tiles at incommensurate scales and angles, so neither the tiling nor the integer modes line up with the axes.
   vec2 q1 = mat2(0.93, 0.36, -0.36, 0.93) * position.xz, q2 = mat2(0.82, -0.57, 0.57, 0.82) * position.xz;
-  vec2 g = s.ba + (mat2(0.93, -0.36, 0.36, 0.93) * textureLod(uMicro, q1 / 1.7 + vec2(0.03, 0.02) * uTime, 3.0).rg / 1.7
-                 + mat2(0.82, 0.57, -0.57, 0.82) * textureLod(uMicro, q2 / 0.73 + vec2(0.37, 0.61) - vec2(0.02, 0.035) * uTime, 3.0).rg / 0.73) * uCausMicro;
+  vec2 g = s.ba + (mat2(0.93, -0.36, 0.36, 0.93) * textureLod(uMicro, q1 / 1.7 + vec2(0.03, 0.02) * uTime, MICRO_LOD).rg / 1.7
+                 + mat2(0.82, 0.57, -0.57, 0.82) * textureLod(uMicro, q2 / 0.73 + vec2(0.37, 0.61) - vec2(0.02, 0.035) * uTime, MICRO_LOD).rg / 0.73) * uCausMicro;
   vec3 N = normalize(vec3(-g.x, 1.0, -g.y));
   vec3 L = normalize(uSunDir);
   vec3 S = vec3(position.x, uWaterY + s.r, position.z);
@@ -252,10 +275,10 @@ uniform vec3 uTint;
 varying vec3 vOld, vNew;
 varying float vValid;
 void main() {
-  if (vValid < 0.999) discard;
+  // Derivatives before any discard: they need every lane of the quad alive.
   vec3 dx = dFdx(vNew), dy = dFdy(vNew);
-  if (max(length(dx), length(dy)) > 0.06) discard; // triangle bridging a depth step (tread edge, wall foot)
   float oldArea = length(cross(dFdx(vOld), dFdy(vOld)));
+  if (vValid < 0.999 || max(length(dx), length(dy)) > CAUST_EDGE) discard; // CAUST_EDGE: triangle bridging a depth step (tread edge, wall foot)
   float newArea = length(cross(dx, dy));
   float intensity = clamp(oldArea / max(newArea, 1e-9), 0.0, 6.0);
   gl_FragColor = vec4(uTint * intensity, 1.0);
@@ -267,15 +290,23 @@ const VERT = (isWall) => /* glsl */ `
 #include <shadowmap_pars_vertex>
 uniform sampler2D uSim, uHeightTex;
 uniform vec3 uDomain, uWallNormal;
-uniform float uWaterY;
+uniform float uWaterY, uTime;
 ${isWall ? 'attribute float aTop;' : ''}
 varying vec3 vWorldPos;
+${ANALYTIC_GLSL}
 void main() {
   vec4 worldPosition = modelMatrix * vec4(position, 1.0);
+  #ifdef WATER_ANALYTIC
+  float hS = waveAt(worldPosition.xz, uTime).r;
+  #else
   float hS = texture2D(uSim, (worldPosition.xz - uDomain.xy) / uDomain.z).r;
+  #endif
   ${isWall ? `if (aTop > 0.5) worldPosition.y = uWaterY + hS;
   else { // glass foot follows the pool bed just inside the pane, so no slab face shows through as a flat strip
     vec4 H = texture2D(uHeightTex, (worldPosition.xz - uWallNormal.xz * 0.05 - uDomain.xy) / uDomain.z);
+    #ifdef WATER_ANALYTIC
+    H.r = H.r * 12.0 - 1.0;
+    #endif
     worldPosition.y = H.a > 0.5 ? min(H.r, uWaterY) - 0.01 : 0.0;
   }` : 'worldPosition.y = uWaterY + hS;'}
   vWorldPos = worldPosition.xyz;
@@ -301,13 +332,40 @@ uniform mat4 uProjInv, uCamWorld, projectionMatrix; // ShaderMaterial only decla
 uniform vec3 uSunDir, uSunColor, uShallow, uDeep, uAbsorb, uSkyLow, uSkyHigh;
 uniform float uScatter, uMicroAmp;
 varying vec3 vWorldPos;
-
+${ANALYTIC_GLSL}
+#ifdef WATER_ANALYTIC
+vec4 simAt(vec2 xz) { return waveAt(xz, uTime); }
+#else
 vec4 simAt(vec2 xz) { return texture2D(uSim, (xz - uDomain.xy) / uDomain.z); }
+#endif
 vec3 viewPosAt(vec2 uv) {
   vec4 v = uProjInv * vec4(uv * 2.0 - 1.0, texture2D(tSceneDepth, uv).r * 2.0 - 1.0, 1.0);
   return v.xyz / v.w;
 }
 vec3 worldPosAt(vec2 uv) { return (uCamWorld * vec4(viewPosAt(uv), 1.0)).xyz; }
+#ifdef WATER_ANALYTIC
+uniform sampler2D uHeightTex;
+// No scene copy: the water path is marched against the baked bed height (8-bit, y in [-1, 11] m).
+float bedThick(vec3 o, vec3 d) {
+  float t = 0.0;
+  for (int i = 0; i < 16; i++) {
+    vec3 q = o + d * (t + 0.35);
+    vec4 H = textureLod(uHeightTex, (q.xz - uDomain.xy) / uDomain.z, 0.0);
+    if (q.y < (H.a > 0.5 ? H.r * 12.0 - 1.0 : 0.0) || q.y > uWaterY + 0.05) break;
+    t += 0.35;
+  }
+  return t + 0.18;
+}
+// Jade water colour over the floor the main pass already drew, premultiplied.
+// shortcut: one blend alpha for all channels (driven by the red loss), so the jade tint rides on the overlay colour; per-channel would need a second draw.
+vec4 waterOver(float thick, float shadow) {
+  vec3 T = exp(-uAbsorb * thick);
+  // Alpha follows the overall (luminance-ish) loss, not the red loss: deep paths would otherwise turn into a flat milky veil.
+  // The overlay is the same in-scatter as waterBody, so depth darkens toward uDeep like the gpgpu path.
+  float a = 1.0 - dot(T, vec3(0.5, 0.4, 0.1));
+  return vec4(mix(uShallow, uDeep, smoothstep(0.3, 4.0, thick)) * mix(0.45, 0.85, shadow) * a, a);
+}
+#endif
 // Beer-Lambert path through the water plus in-scattered jade light (dimmer in shade).
 vec3 waterBody(vec3 refr, float thick, float shadow) {
   vec3 T = exp(-uAbsorb * thick);
@@ -323,8 +381,12 @@ vec2 microLayer(vec2 p, float S, vec2 flow, float t, vec2 off) {
   return mix(b, a, 1.0 - abs(1.0 - 2.0 * ph)) / S;
 }
 vec2 microGrad(vec2 p, float t) {
+  #ifdef WATER_ANALYTIC
+  return (waveAt(p * 3.7, t * 1.9).ba * 3.7 + 0.6 * waveAt(p.yx * 6.1 + 1.3, t * 2.6).ba * 6.1) * uMicroAmp;
+  #else
   return (microLayer(p, 1.7, vec2(0.21, 0.13), t * 0.11, vec2(0.37, 0.61))
         + 0.8 * microLayer(p, 0.73, vec2(-0.12, 0.24), t * 0.17 + 0.3, vec2(0.53, 0.29))) * uMicroAmp;
+  #endif
 }
 // Reoriented normal mapping of the micro detail onto the physical macro normal (tangent space z-up = world y).
 vec3 rnm(vec2 gMacro, vec2 gMicro) {
@@ -345,6 +407,11 @@ void main() {
   vec2 uv = gl_FragCoord.xy / uResolution;
   float shadow = getShadowMask();
 
+  #ifdef WATER_ANALYTIC
+  vec4 w = waterOver(bedThick(vWorldPos, refract(-V, N, 0.75)), shadow);
+  vec3 col = w.rgb;
+  float a = w.a;
+  #else
   // Screen-space refraction: shift by the difference between the perturbed and the flat refracted ray.
   float waterZ = -(viewMatrix * vec4(vWorldPos, 1.0)).z;
   float d0 = clamp(distance(worldPosAt(uv), vWorldPos), 0.0, 2.5);
@@ -354,10 +421,14 @@ void main() {
   if (-viewPosAt(ruv).z < waterZ + 0.02) ruv = uv; // would pick up something in front of the water
   float thick = min(distance(worldPosAt(ruv), vWorldPos), 14.0);
   vec3 col = waterBody(texture2D(tSceneColor, ruv).rgb, thick, shadow);
+  float a = 1.0;
+  #endif
 
+  // col is premultiplied by a from here on (a = 1 with the scene copy).
   vec3 R = reflect(-V, N);
   float F = 0.02 + 0.98 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
   col = mix(col, envColor(R) * mix(0.55, 1.0, shadow), F);
+  a = mix(a, 1.0, F);
   vec3 L = normalize(uSunDir);
   col += uSunColor * pow(max(dot(N, normalize(L + V)), 0.0), 700.0) * 5.0 * shadow;
 
@@ -365,8 +436,9 @@ void main() {
   float slope = length(s.ba);
   float froth = smoothstep(0.35, 0.9, slope) * smoothstep(0.35, 0.7, fract(sin(dot(floor(p * 60.0), vec2(12.9898, 78.233))) * 43758.5453));
   col = mix(col, vec3(0.80, 0.92, 0.90) * mix(0.5, 1.0, shadow), froth * 0.5);
+  a = mix(a, 1.0, froth * 0.5);
 
-  gl_FragColor = vec4(col, 1.0);
+  gl_FragColor = vec4(col / a, a);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
 }`;
@@ -379,10 +451,15 @@ void main() {
   vec3 V = normalize(cameraPosition - vWorldPos);
   vec3 dir = -V;
   float dTop = uWaterY + simAt(vWorldPos.xz).r - vWorldPos.y;
+  #ifdef WATER_ANALYTIC
+  vec4 w = waterOver(bedThick(vWorldPos, dir), 1.0);
+  vec3 col = w.rgb; // premultiplied
+  float a = w.a;
+  #else
   // Flat glass: the scene behind is seen straight through, tinted by the water path.
   float thick = min(distance(worldPosAt(uv), vWorldPos), 14.0);
   vec3 col = waterBody(texture2D(tSceneColor, uv).rgb, thick, 1.0);
-
+  float a = 1.0;
   // Faint shafts: the caustic light field integrated along the view ray inside the water.
   float len = min(thick, 4.0);
   vec3 sh = vec3(0.0);
@@ -391,17 +468,20 @@ void main() {
     sh += textureLod(uCaustTex, lightUV(q), 3.0).rgb * exp(-max(uWaterY - q.y, 0.0) * 0.4);
   }
   col += vec3(0.006, 0.024, 0.020) * sh * len / 8.0;
+  #endif
 
   float F = 0.04 + 0.96 * pow(1.0 - max(dot(uWallNormal, V), 0.0), 5.0);
   col = mix(col, envColor(reflect(dir, uWallNormal)), F * 0.35);
+  a = mix(a, 1.0, F * 0.35);
 
   // Hairlines (~1 px at any zoom): meniscus following the simulated surface, and the vertical corner edge.
   float men = exp(-abs(dTop) / max(fwidth(dTop) * 0.8, 1e-5)) * 0.32;
   float corner = dot(vec2(${GLASS.toFixed(2)}) - vWorldPos.xz, uWallNormal.zx);
   float edge = exp(-abs(corner) / max(fwidth(corner) * 0.8, 1e-5)) * 0.22;
   col += vec3(0.82, 0.96, 0.92) * (men + edge);
+  a = min(1.0, a + men + edge);
 
-  gl_FragColor = vec4(col, 1.0);
+  gl_FragColor = vec4(col / a, a);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
 }`;
@@ -448,72 +528,131 @@ function wallGeometry(line, toXYZ, normal) {
   return g;
 }
 
-export function createWater(renderer, scene, camera) {
-  const ext = renderer.extensions;
-  if (!ext.has('EXT_color_buffer_float') && !ext.has('EXT_color_buffer_half_float')) throw new Error('Water needs float render targets (EXT_color_buffer_float).');
-  const TYPE = ext.has('EXT_color_buffer_float') && ext.has('OES_texture_float_linear') ? THREE.FloatType : THREE.HalfFloatType;
-  const info = { simType: TYPE === THREE.FloatType ? 'Float32' : 'Float16', sim: `${SIM_N}^2`, caustics: `${CAUST_N}^2`, grid: `${CAUST_GRID}^2`, dt: SIM_DT, c: WAVE_C };
 
-  const gpu = new GPUComputationRenderer(SIM_N, SIM_N, renderer).setDataType(TYPE);
+export function createWater(renderer, scene, camera, { mobile = false, analytic = false } = {}) {
+  const Q = mobile ? TIERS.mobile : TIERS.desktop;
+  const gl = renderer.getContext(), ext = renderer.extensions;
+  const fboOK = (target) => {
+    renderer.setRenderTarget(target);
+    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    renderer.setRenderTarget(null);
+    return ok;
+  };
+  const colorFloat = ext.has('EXT_color_buffer_float'), colorHalf = colorFloat || ext.has('EXT_color_buffer_half_float');
+  const TYPE = !mobile && colorFloat && ext.has('OES_texture_float_linear') ? THREE.FloatType : THREE.HalfFloatType;
+  let mode = analytic || !colorHalf ? 'analytic' : 'gpgpu';
+  // These passes own the frame: one shadow refresh per frame, and stats summed over every pass.
+  renderer.shadowMap.autoUpdate = false;
+  renderer.info.autoReset = false;
+
   const mirror = THREE.MirroredRepeatWrapping;
   const rtOpts = (type, filter, extra = {}) => ({ type, minFilter: filter, magFilter: filter, wrapS: THREE.ClampToEdgeWrapping, wrapT: THREE.ClampToEdgeWrapping, ...extra });
-
-  // Pass 0 targets.
-  const heightRT = new THREE.WebGLRenderTarget(SIM_N, SIM_N, rtOpts(TYPE, THREE.NearestFilter));
-  const wetMaskRT = gpu.createRenderTarget(SIM_N, SIM_N, mirror, mirror, THREE.NearestFilter, THREE.NearestFilter);
-  const lightEnvRT = new THREE.WebGLRenderTarget(CAUST_N, CAUST_N, rtOpts(TYPE, THREE.LinearFilter));
-  const microRT = new THREE.WebGLRenderTarget(512, 512, { type: THREE.HalfFloatType, wrapS: THREE.RepeatWrapping, wrapT: THREE.RepeatWrapping, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: true, depthBuffer: false });
-  const microMat = gpu.createShaderMaterial(MICRO_FS);
-  microMat.defines.resolution = 'vec2(512.0, 512.0)';
-  gpu.doRenderTarget(microMat, microRT);
-
-  // Pass 1.
-  const simVar = gpu.addVariable('tSim', SIM_FS, gpu.createTexture());
-  gpu.setVariableDependencies(simVar, [simVar]);
-  Object.assign(simVar, { wrapS: mirror, wrapT: mirror, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
-  const simU = simVar.material.uniforms;
-  Object.assign(simU, {
-    tMask: { value: wetMaskRT.texture }, uDomain: shared.uDomain,
-    uDt: { value: SIM_DT }, uC: { value: WAVE_C }, uDx: { value: DOM.size / SIM_N }, uDamp: { value: 0.45 },
-    uStep: { value: 0 }, uT: { value: 0 }, uDrops: { value: 0.0045 }, uWind: { value: 0.04 },
-    uImp: { value: Array.from({ length: 8 }, () => new THREE.Vector4()) },
-  });
-  const err = gpu.init();
-  if (err) throw new Error(`GPUComputationRenderer: ${err}`);
-  const zero = gpu.createTexture();
-
-  // Pass 2.
-  const causticsRT = new THREE.WebGLRenderTarget(CAUST_N, CAUST_N, { type: THREE.HalfFloatType, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: true, depthBuffer: false });
-  shared.uCaustTex.value = causticsRT.texture;
-  shared.uLightEnv.value = lightEnvRT.texture;
-  const causticScene = new THREE.Scene();
-  const causMicro = { value: 0.07 }; // focal length of the micro ripples lands near the 2.5-2.8 m floor
-  const cg = surfaceGeometry(gridLine(LDOM.x0, LDOM.x0 + LDOM.size, LDOM.size / (CAUST_GRID - 1)), gridLine(LDOM.z0, LDOM.z0 + LDOM.size, LDOM.size / (CAUST_GRID - 1)));
-  IORS.forEach((ior, i) => {
-    const m = new THREE.ShaderMaterial({
-      uniforms: { ...shared, uMicro: { value: microRT.texture }, tMask: { value: wetMaskRT.texture }, uIor: { value: ior }, uCausMicro: causMicro, uTint: { value: new THREE.Vector3(i === 0, i === 1, i === 2) } },
-      vertexShader: CAUST_VS, fragmentShader: CAUST_FS,
-      blending: THREE.AdditiveBlending, transparent: true, depthTest: false, depthWrite: false, side: THREE.DoubleSide,
-    });
-    const mesh = new THREE.Mesh(cg, m);
-    mesh.frustumCulled = false;
-    causticScene.add(mesh);
-  });
   const passCam = new THREE.OrthographicCamera(-100, 100, 100, -100, -1000, 1000); // positions are emitted in clip space directly
+  const causticScene = new THREE.Scene();
+  let gpu = null, simVar, simU, zero, heightRT, wetMaskRT, lightEnvRT, microRT, microMat, causticsRT;
 
-  // Pass 3/4.
+  if (mode === 'gpgpu') {
+    const made = [];
+    const keep = (o) => (made.push(o), o);
+    try {
+      gpu = keep(new GPUComputationRenderer(Q.sim, Q.sim, renderer).setDataType(TYPE));
+      // Pass 0 targets.
+      heightRT = keep(new THREE.WebGLRenderTarget(Q.sim, Q.sim, rtOpts(TYPE, THREE.NearestFilter)));
+      wetMaskRT = keep(gpu.createRenderTarget(Q.sim, Q.sim, mirror, mirror, THREE.NearestFilter, THREE.NearestFilter));
+      lightEnvRT = keep(new THREE.WebGLRenderTarget(Q.env, Q.env, rtOpts(TYPE, THREE.LinearFilter)));
+      microRT = keep(new THREE.WebGLRenderTarget(Q.micro, Q.micro, { type: THREE.HalfFloatType, wrapS: THREE.RepeatWrapping, wrapT: THREE.RepeatWrapping, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: true, depthBuffer: false }));
+      causticsRT = keep(new THREE.WebGLRenderTarget(Q.caust, Q.caust, { type: THREE.HalfFloatType, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: true, depthBuffer: false }));
+      // Probe before anything renders into them: an incomplete float FBO only shows up as GL errors otherwise.
+      if (![heightRT, wetMaskRT, lightEnvRT, microRT, causticsRT].every(fboOK)) throw new Error('float framebuffer incomplete');
+      microMat = keep(gpu.createShaderMaterial(MICRO_FS(Q.modes)));
+      microMat.defines.resolution = `vec2(${Q.micro}.0, ${Q.micro}.0)`;
+
+      // Pass 1.
+      simVar = gpu.addVariable('tSim', SIM_FS, gpu.createTexture());
+      gpu.setVariableDependencies(simVar, [simVar]);
+      Object.assign(simVar, { wrapS: mirror, wrapT: mirror, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
+      simU = simVar.material.uniforms;
+      Object.assign(simU, {
+        tMask: { value: wetMaskRT.texture }, uDomain: shared.uDomain,
+        uDt: { value: SIM_DT }, uC: { value: WAVE_C }, uDx: { value: DOM.size / Q.sim }, uDamp: { value: 0.45 },
+        uStep: { value: 0 }, uT: { value: 0 }, uDrops: { value: 0.0045 }, uWind: { value: 0.04 },
+        uImp: { value: Array.from({ length: 8 }, () => new THREE.Vector4()) },
+      });
+      const err = gpu.init();
+      if (err) throw new Error(`GPUComputationRenderer: ${err}`);
+      if (!simVar.renderTargets.every(fboOK)) throw new Error('simulation framebuffer incomplete');
+      zero = gpu.createTexture();
+
+      // Pass 2: desktop one draw per wavelength; mobile one merged draw with a faint warm sunlight tint.
+      const cg = surfaceGeometry(gridLine(LDOM.x0, LDOM.x0 + LDOM.size, LDOM.size / (Q.grid - 1)), gridLine(LDOM.z0, LDOM.z0 + LDOM.size, LDOM.size / (Q.grid - 1)));
+      const causMicro = { value: 0.07 }; // focal length of the micro ripples lands near the 2.5-2.8 m floor
+      Q.iors.forEach((ior, i) => {
+        const m = new THREE.ShaderMaterial({
+          // Edge test is per RT texel; MICRO_LOD keeps the micro ripples at the same blur (64^2) for any micro size.
+          defines: { CAUST_EDGE: (0.06 * 1024 / Q.caust).toFixed(3), MICRO_LOD: Math.log2(Q.micro / 64).toFixed(1) },
+          uniforms: { ...shared, uMicro: { value: microRT.texture }, tMask: { value: wetMaskRT.texture }, uIor: { value: ior }, uCausMicro: causMicro,
+            uTint: { value: Q.iors.length > 1 ? new THREE.Vector3(i === 0, i === 1, i === 2) : new THREE.Vector3(1.04, 1.0, 0.92) } },
+          vertexShader: CAUST_VS, fragmentShader: CAUST_FS,
+          blending: THREE.AdditiveBlending, transparent: true, depthTest: false, depthWrite: false, side: THREE.DoubleSide,
+        });
+        const mesh = new THREE.Mesh(cg, m);
+        mesh.frustumCulled = false;
+        causticScene.add(mesh);
+      });
+      shared.uCaustTex.value = causticsRT.texture;
+      shared.uLightEnv.value = lightEnvRT.texture;
+    } catch (e) {
+      console.warn(`Water: ${e.message}; switching to the analytic fallback.`);
+      made.forEach((o) => o.dispose());
+      gpu = null;
+      mode = 'analytic';
+    }
+  }
+  if (mode === 'analytic') {
+    heightRT = new THREE.WebGLRenderTarget(Q.sim, Q.sim, rtOpts(THREE.UnsignedByteType, THREE.NearestFilter));
+    // Receivers keep their maths: flat light (0.63 * uCaustic ~ 1) and no depth residual (a = 0).
+    const flat = new THREE.DataTexture(new Uint8Array([160, 160, 160, 0]), 1, 1);
+    flat.needsUpdate = true;
+    shared.uCaustTex.value = shared.uLightEnv.value = flat;
+  }
+  const defines = mode === 'analytic' ? { WATER_ANALYTIC: '' } : {};
+
+  // Pass 3/4. The scene copy may be smaller than the screen; uResolution stays the drawing-buffer size so uv lines up.
+  // The analytic fallback has no scene copy: its water blends over the main pass.
   const size = renderer.getDrawingBufferSize(new THREE.Vector2());
-  const rt = new THREE.WebGLRenderTarget(size.x, size.y, { type: THREE.HalfFloatType, samples: 4 });
-  rt.depthTexture = new THREE.DepthTexture(size.x, size.y, THREE.UnsignedIntType);
-  rt.resolveDepthBuffer = true;
+  const rs = (v) => Math.max(1, Math.round(v * Q.refr));
+  let rt = null;
+  if (mode === 'gpgpu') {
+    for (const [type, samples] of [[colorHalf ? THREE.HalfFloatType : THREE.UnsignedByteType, Q.samples], [colorHalf ? THREE.HalfFloatType : THREE.UnsignedByteType, 0], [THREE.UnsignedByteType, 0]]) {
+      rt = new THREE.WebGLRenderTarget(rs(size.x), rs(size.y), { type, samples });
+      rt.depthTexture = new THREE.DepthTexture(rs(size.x), rs(size.y), THREE.UnsignedIntType);
+      rt.resolveDepthBuffer = true;
+      if (fboOK(rt)) break;
+      rt.dispose();
+      rt = null;
+    }
+    if (!rt) throw new Error('无法创建水面折射渲染目标（framebuffer incomplete）');
+  }
+
+  const pass = () => ({ triangles: 0, calls: 0 });
+  const info = {
+    mode, simType: gpu ? (TYPE === THREE.FloatType ? 'Float32' : 'Float16') : 'none',
+    simSize: gpu ? Q.sim : 0, causticsSize: gpu ? Q.caust : 0, causticsGrid: gpu ? Q.grid : 0, causticsPasses: gpu ? Q.iors.length : 0,
+    receiverSize: gpu ? Q.env : 0, microSize: gpu ? Q.micro : 0, surfaceGrid: Q.surf,
+    refractionScale: rt ? Q.refr : 0, refractionSamples: rt?.samples ?? 0, refractionType: rt ? (rt.texture.type === THREE.HalfFloatType ? 'Float16' : 'RGBA8') : 'none',
+    dt: SIM_DT, c: WAVE_C,
+    passes: { caustics: pass(), shadow: pass(), refraction: pass(), main: pass() }, // last frame
+
+  };
+
   const own = {
-    tSceneColor: { value: rt.texture },
-    tSceneDepth: { value: rt.depthTexture },
+    tSceneColor: { value: rt?.texture ?? null },
+    tSceneDepth: { value: rt?.depthTexture ?? null },
     uResolution: { value: size.clone() },
     uProjInv: { value: camera.projectionMatrixInverse },
     uCamWorld: { value: camera.matrixWorld },
     uHeightTex: { value: heightRT.texture },
-    uMicro: { value: microRT.texture },
+    uMicro: { value: microRT?.texture ?? null },
     uMicroAmp: { value: 0.13 },
     uSunColor: { value: new THREE.Color(1.0, 0.86, 0.62).multiplyScalar(3.0) },
     uShallow: { value: new THREE.Color('#20a88c') },
@@ -526,8 +665,9 @@ export function createWater(renderer, scene, camera) {
   const makeMat = (vert, frag, extra = {}) => {
     const uniforms = THREE.UniformsUtils.merge([THREE.UniformsLib.lights, { uWallNormal: { value: new THREE.Vector3() } }]);
     Object.assign(uniforms, shared, own, extra);
-    return new THREE.ShaderMaterial({ uniforms, vertexShader: vert, fragmentShader: frag, lights: true });
+    return new THREE.ShaderMaterial({ defines, uniforms, vertexShader: vert, fragmentShader: frag, lights: true, transparent: !rt });
   };
+  const STEP = DOM.size / (Q.surf - 1);
   const xs = gridLine(DOM.x0, GLASS, STEP), zs = gridLine(DOM.z0, GLASS, STEP);
   const group = new THREE.Group();
   group.name = 'Water';
@@ -559,7 +699,7 @@ export function createWater(renderer, scene, camera) {
     group,
     uniforms: own,
     info,
-    // Pass 0: run once after the quarry is loaded.
+    // Pass 0: run after the quarry is loaded, and again after a lost WebGL context comes back (GPU caches are gone).
     bake(quarry) {
       L.copy(shared.uSunDir.value).normalize();
       shared.uShear.value.set(L.x / L.y, L.z / L.y);
@@ -567,8 +707,10 @@ export function createWater(renderer, scene, camera) {
       tmp.add(quarry);
       const prevClear = renderer.getClearColor(new THREE.Color()), prevAlpha = renderer.getClearAlpha();
       renderer.setClearColor(0x000000, 0);
-      for (const [target, vs, fs] of [[heightRT, HEIGHT_VS, HEIGHT_FS], [lightEnvRT, ENV_VS, ENV_FS]]) {
-        tmp.overrideMaterial = new THREE.ShaderMaterial({ uniforms: { ...shared }, vertexShader: vs, fragmentShader: fs, side: THREE.DoubleSide });
+      const passes = [[heightRT, HEIGHT_VS, HEIGHT_FS]];
+      if (gpu) passes.push([lightEnvRT, ENV_VS, ENV_FS]);
+      for (const [target, vs, fs] of passes) {
+        tmp.overrideMaterial = new THREE.ShaderMaterial({ defines, uniforms: { ...shared }, vertexShader: vs, fragmentShader: fs, side: THREE.DoubleSide });
         renderer.setRenderTarget(target);
         renderer.clear();
         renderer.render(tmp, passCam);
@@ -577,18 +719,22 @@ export function createWater(renderer, scene, camera) {
       renderer.setRenderTarget(null);
       renderer.setClearColor(prevClear, prevAlpha);
       parent.add(quarry);
-      const maskMat = gpu.createShaderMaterial(MASK_FS, { tHeight: { value: heightRT.texture }, uDomain: shared.uDomain, uWaterY: shared.uWaterY });
-      gpu.doRenderTarget(maskMat, wetMaskRT);
-      maskMat.dispose();
+      if (gpu) {
+        const maskMat = gpu.createShaderMaterial(MASK_FS, { tHeight: { value: heightRT.texture }, uDomain: shared.uDomain, uWaterY: shared.uWaterY });
+        gpu.doRenderTarget(maskMat, wetMaskRT);
+        maskMat.dispose();
+        gpu.doRenderTarget(microMat, microRT);
+      }
       simK = null;
     },
     // Fixed-step simulation up to time t. A jump (seek, loop) restarts with a deterministic warm-up.
     update(t, impulses) {
+      if (!gpu) return; // analytic surface is a function of uTime
       const target = Math.floor(t / SIM_DT + 1e-6);
       let n = MAX_STEPS;
       if (simK === null || target < simK || target - simK > 30) {
         reset();
-        simK = target - WARM_STEPS;
+        simK = target - Q.warm;
         n = Infinity;
       }
       while (simK < target && n-- > 0) step(++simK, impulses);
@@ -596,20 +742,46 @@ export function createWater(renderer, scene, camera) {
       shared.uSim.value = gpu.getCurrentRenderTarget(simVar).texture;
     },
     setSize(w, h) {
-      rt.setSize(w, h);
+      rt?.setSize(rs(w), rs(h));
       own.uResolution.value.set(w, h);
     },
     render() {
-      renderer.setRenderTarget(causticsRT);
-      renderer.clear();
-      renderer.render(causticScene, passCam);
-      group.visible = false;
-      renderer.setRenderTarget(rt);
-      renderer.clear();
-      renderer.render(scene, camera);
-      renderer.setRenderTarget(null);
-      group.visible = true;
-      renderer.render(scene, camera);
+      const r = renderer.info.render;
+      renderer.info.reset();
+      const measure = (k, draw) => {
+        const t = r.triangles, c = r.calls;
+        draw();
+        info.passes[k] = { triangles: r.triangles - t, calls: r.calls - c };
+      };
+      measure('caustics', () => {
+        if (!gpu) return;
+        renderer.setRenderTarget(causticsRT);
+        renderer.clear();
+        renderer.render(causticScene, passCam);
+        renderer.setRenderTarget(null);
+      });
+      const mask = camera.layers.mask;
+      measure('shadow', () => {
+        // The camera sees only the lights, the shadow camera (own layer mask) every caster; one map per frame for both passes.
+        renderer.shadowMap.needsUpdate = true;
+        camera.layers.set(LIGHT_LAYER);
+        renderer.autoClear = false;
+        renderer.render(scene, camera);
+        renderer.autoClear = true;
+        camera.layers.mask = mask;
+      });
+      measure('refraction', () => {
+        if (!rt) return;
+        group.visible = false;
+        camera.layers.disable(DRY_LAYER);
+        renderer.setRenderTarget(rt);
+        renderer.clear();
+        renderer.render(scene, camera);
+        renderer.setRenderTarget(null);
+        camera.layers.mask = mask;
+        group.visible = true;
+      });
+      measure('main', () => renderer.render(scene, camera));
     },
   };
 }

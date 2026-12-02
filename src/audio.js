@@ -1,8 +1,22 @@
 // Procedural ambience: lapping water, rustling leaves, distant birds and a splash. Silent until enabled by a click.
+// `on` is the user's wish; `playing` is what the (possibly suspended or interrupted) context actually does.
 export class Ambience {
   constructor() {
     this.ctx = null;
     this.on = false;
+    this.hidden = false;
+    this.onchange = null; // (playing) => void, keeps the HUD button honest
+  }
+
+  get playing() {
+    return this.on && !this.hidden && this.ctx?.state === 'running';
+  }
+
+  // Birds only while actually audible; re-run on every context state change.
+  sync() {
+    clearInterval(this.birdTimer);
+    this.birdTimer = this.playing ? setInterval(() => Math.random() < 0.55 && this.bird(), 1700) : null;
+    this.onchange?.(this.playing);
   }
 
   noiseBuffer(ctx, brown) {
@@ -39,7 +53,8 @@ export class Ambience {
   }
 
   start() {
-    const ctx = (this.ctx = new AudioContext());
+    const ctx = (this.ctx = new (window.AudioContext || window.webkitAudioContext)());
+    ctx.onstatechange = () => this.sync();
     this.master = ctx.createGain();
     this.master.gain.value = 0;
     this.master.connect(ctx.destination);
@@ -47,7 +62,6 @@ export class Ambience {
     const brown = this.noiseBuffer(ctx, true);
     this.loop(brown, 'lowpass', 520, 0.7, 0.32, 0.35, 0.16); // water lapping
     this.loop(this.white, 'bandpass', 2600, 0.6, 0.035, 0.12, 0.025); // breeze in leaves
-    this.birdTimer = setInterval(() => this.on && Math.random() < 0.55 && this.bird(), 1700);
   }
 
   bird() {
@@ -71,7 +85,7 @@ export class Ambience {
   }
 
   splash() {
-    if (!this.on) return;
+    if (!this.playing) return;
     const { ctx } = this;
     const t = ctx.currentTime;
     const src = ctx.createBufferSource();
@@ -90,11 +104,27 @@ export class Ambience {
     src.stop(t + 1.2);
   }
 
-  toggle() {
+  // Must run inside the click handler (mobile autoplay policy). Resolves to whether sound is really playing.
+  async toggle() {
     if (!this.ctx) this.start();
     this.on = !this.on;
-    if (this.on) this.ctx.resume();
-    this.master.gain.setTargetAtTime(this.on ? 0.9 : 0, this.ctx.currentTime, 0.4);
-    return this.on;
+    this.master.gain.setTargetAtTime(this.on ? 0.9 : 0, this.ctx.currentTime, this.on ? 0.4 : 0.08);
+    if (this.on) {
+      await this.ctx.resume().catch(() => {});
+      if (this.ctx.state !== 'running') this.on = false;
+    } else {
+      setTimeout(() => !this.on && this.ctx.suspend(), 350); // after the short fade
+    }
+    this.sync();
+    return this.playing;
+  }
+
+  // Page hidden: stop the timer and the audio thread; back again: resume only if the user had it on.
+  setHidden(hidden) {
+    this.hidden = hidden;
+    if (!this.ctx) return;
+    if (hidden) this.ctx.suspend().catch(() => {});
+    else if (this.on) this.ctx.resume().catch(() => {});
+    this.sync();
   }
 }

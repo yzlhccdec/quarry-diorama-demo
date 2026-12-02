@@ -18,6 +18,11 @@ const SWIM_ROUTE = new THREE.CatmullRomCurve3([
   [-1.4, 2.85], [-1.3, 3.45], [0.1, 3.55], [1.6, 3.75], [2.6, 3.95], [3.1, 3.7],
 ].map(([x, z]) => new THREE.Vector3(x, 0, z)), false, 'centripetal');
 const SWIM_T0 = 8.2, SWIM_T1 = 22.4;
+// What the water close-up must keep in frame: the diver standing on the ledge (head ~1.7 m up), the entry and the swim loop.
+const routeBox = new THREE.Box3().setFromPoints(SWIM_ROUTE.getPoints(64));
+export const WATER_FRAME = [STAND, STAND.clone().setY(STAND.y + 1.7), ENTRY,
+  ...[[routeBox.min.x, routeBox.min.z], [routeBox.max.x, routeBox.min.z], [routeBox.min.x, routeBox.max.z], [routeBox.max.x, routeBox.max.z]]
+    .map(([x, z]) => new THREE.Vector3(x, WATER_Y, z))];
 const EXIT_X = 2.95;
 const EXIT_STEPS = [[2.45, 2.5], [1.9, 3.1], [1.3, 3.87], [0.75, 4.35]]; // (z, tread y) climbing out to the ledge
 
@@ -101,9 +106,13 @@ function makeSplash() {
     const a = rnd() * Math.PI * 2, sp = 0.4 + rnd() * 1.6, up = 1.6 + rnd() * 3.2, delay = rnd() * 0.25;
     return { vx: Math.cos(a) * sp, vz: Math.sin(a) * sp, vy: up, delay, r: rnd() * 0.12 };
   });
+  let idle = false; // every particle parked below the floor: nothing to upload
   return {
     pts,
     update(age) {
+      const active = age > 0 && age < 1.9; // delay <= 0.25 s + 1.6 s flight
+      if (!active && idle) return;
+      idle = !active;
       const p = geo.attributes.position;
       for (let i = 0; i < N; i++) {
         const q = parts[i], tau = age - q.delay;

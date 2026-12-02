@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { WATER_Y, shared, patchCaustics } from './water.js';
+import { WATER_Y, shared, patchCaustics, ANALYTIC_GLSL } from './water.js';
 
 // Gentle wind sway on foliage; the same patch goes on the shadow depth material so the dappled shadows move too.
 export function patchWind(material, amp) {
@@ -70,7 +70,8 @@ function dragonfly() {
   return g;
 }
 
-export function createEcosystem(scene) {
+// analytic: no simulated height field (fallback water), so leaves bob on the analytic ripples instead.
+export function createEcosystem(scene, { analytic = false, fishShadows = true } = {}) {
   const group = new THREE.Group();
   group.name = 'Ecosystem';
   scene.add(group);
@@ -82,14 +83,14 @@ export function createEcosystem(scene) {
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nuniform float uTime;')
       .replace('#include <begin_vertex>', `#include <begin_vertex>
-        float tailW = smoothstep(0.02, -0.15, transformed.x);
+        float tailW = 1.0 - smoothstep(-0.15, 0.02, transformed.x);
         transformed.z += sin(uTime * 11.0 + float(gl_InstanceID) * 1.7 + transformed.x * 30.0) * 0.035 * tailW;`);
     // A little self-glow in their own colour so they still read as orange/gold through the deep jade water.
     shader.fragmentShader = shader.fragmentShader.replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n totalEmissiveRadiance += vColor.rgb * 0.3;');
   };
   patchCaustics(fishMat);
   const fish = new THREE.InstancedMesh(fishGeometry(), fishMat, 10);
-  fish.castShadow = true;
+  fish.castShadow = fishShadows;
   const fishColors = ['#ff5a1a', '#ff8a2c', '#ffe2a8', '#ff4a18', '#ffc84a', '#ff6e22', '#fff0d0', '#f04a14', '#ffa834', '#ff5e1f'];
   const r = rng(11);
   const fishP = fishColors.map((c, i) => {
@@ -102,11 +103,15 @@ export function createEcosystem(scene) {
   const leafMat = new THREE.MeshStandardMaterial({ roughness: 0.7, side: THREE.DoubleSide });
   // Bob and tilt on the simulated surface: h and its gradient (sim .r, .ba) sampled at the leaf centre.
   leafMat.onBeforeCompile = (shader) => {
-    Object.assign(shader.uniforms, { uSim: shared.uSim, uDomain: shared.uDomain });
+    Object.assign(shader.uniforms, { uSim: shared.uSim, uDomain: shared.uDomain, uTime: shared.uTime });
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `#include <common>
-        uniform sampler2D uSim; uniform vec3 uDomain;
-        vec4 leafSim() { return texture2D(uSim, ((modelMatrix * instanceMatrix[3]).xz - uDomain.xy) / uDomain.z); }`)
+        uniform sampler2D uSim; uniform vec3 uDomain; uniform float uTime;
+        ${ANALYTIC_GLSL}
+        vec4 leafSim() {
+          ${analytic ? 'return waveAt((modelMatrix * instanceMatrix[3]).xz, uTime);'
+            : 'return texture2D(uSim, ((modelMatrix * instanceMatrix[3]).xz - uDomain.xy) / uDomain.z);'}
+        }`)
       .replace('#include <beginnormal_vertex>', `#include <beginnormal_vertex>
         vec4 lsim = leafSim();
         objectNormal = transpose(mat3(instanceMatrix)) * normalize(vec3(-lsim.b, 1.0, -lsim.a));`)
